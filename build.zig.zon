@@ -1,0 +1,16 @@
+.{
+    .name = .anytls_zig,
+    .version = "0.1.0",
+    .fingerprint = 0x8e93a0d41b3a6258,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        // ianic/tls.zig — pure Zig TLS 1.2/1.3 client + TLS 1.3 server.
+        // Vendored from commit bd22bcb73f423389441a1de80bf031ef1b623cce
+        // ("update to zig 0.17", 2026-10-03) with small performance patches,
+        // see vendor/tls/PATCHES.md.
+        .tls = .{
+            .path = "vendor/tls",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "vendor", "README.md" },
+}
