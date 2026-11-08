@@ -17,6 +17,7 @@ var cert_key: tls.config.CertKeyPair = undefined;
 pub fn main(init: std.process.Init) !void {
     rt.init(init.io, std.heap.smp_allocator);
     log.setFromEnv(init.environ_map.get("LOG_LEVEL"));
+    log.setTimezoneFromEnv(init.environ_map.get("LOG_TZ_OFFSET"));
     try padding.initDefault(rt.gpa);
 
     const args = try init.minimal.args.toSlice(init.arena.allocator());

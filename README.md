@@ -39,6 +39,19 @@ tls.zig 已内置在 `vendor/tls/`，构建不需要联网下载依赖。
 
 参数与 Go 版本一致（Go `flag` 风格：`-p xxx`、`-p=xxx`、`--p xxx` 均可）。日志级别用环境变量 `LOG_LEVEL`（debug/info/warn/error）。
 
+### 日志时间与时区
+
+日志时间戳是 RFC3339，默认 UTC（`2026-11-08T02:35:21Z`）。设置环境变量 **`LOG_TZ_OFFSET`**
+可输出本地时间，取值形如 `+0800`、`+08:00`、`-0530`、`+0545`（也能接受 `UTC`/`Z`/`GMT` 表示 UTC）：
+
+```sh
+LOG_TZ_OFFSET=$(date +%z) ./anytls-server -l "[::]:8443" -p pass
+# → INFO[2026-11-08T10:35:21+08:00] [Server] Listening TCP [::]:8443
+```
+
+实现上只做「epoch + 固定偏移」，不解析 TZif / TZ 数据库；跨夏令时需要外部传入当前偏移
+（`date +%z` 就是当前生效值，所以脚本里用它最稳）。OpenWrt 包 `ant` 的 init 已经这么做了。
+
 ### 服务端
 
 ```sh
