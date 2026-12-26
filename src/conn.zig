@@ -213,12 +213,92 @@ pub const TcpConn = struct {
 };
 
 /// Resolve + connect "host:port" style destination.
+/// Domain targets go through a small DNS cache: the address that won the
+/// last connect is reused for `dns_ttl_ms`, skipping the lookup round trip.
+/// On a miss (or when the cached address fails) std's HostName.connect runs
+/// the lookup and races every address, and the winner is cached.
 pub fn dialHost(host: []const u8, port: u16) !net.Stream {
     var h = host;
     if (h.len >= 2 and h[0] == '[' and h[h.len - 1] == ']') h = h[1 .. h.len - 1];
     if (net.IpAddress.parse(h, port)) |addr| {
         return addr.connect(rt.io, .{ .mode = .stream });
     } else |_| {}
+    if (dns_cache.get(h)) |cached| {
+        var a = cached;
+        a.setPort(port);
+        if (a.connect(rt.io, .{ .mode = .stream })) |st| return st else |_| dns_cache.remove(h);
+    }
     const hn = try net.HostName.init(h);
-    return hn.connect(rt.io, port, .{ .mode = .stream });
+    const st = try hn.connect(rt.io, port, .{ .mode = .stream });
+    if (peerAddress(st.socket.handle)) |peer| dns_cache.put(h, peer);
+    return st;
+}
+
+/// Remote address of a connected socket (std's socket.address is the local one).
+fn peerAddress(handle: std.posix.fd_t) ?net.IpAddress {
+    const linux = std.os.linux;
+    var ss: linux.sockaddr.storage = undefined;
+    var len: linux.socklen_t = @sizeOf(linux.sockaddr.storage);
+    if (linux.errno(linux.getpeername(handle, @ptrCast(&ss), &len)) != .SUCCESS) return null;
+    switch (ss.family) {
+        linux.AF.INET => {
+            const in: *const linux.sockaddr.in = @ptrCast(&ss);
+            return .{ .ip4 = .{ .bytes = @bitCast(in.addr), .port = std.mem.bigToNative(u16, in.port) } };
+        },
+        linux.AF.INET6 => {
+            const in6: *const linux.sockaddr.in6 = @ptrCast(&ss);
+            return .{ .ip6 = .{ .bytes = in6.addr, .port = std.mem.bigToNative(u16, in6.port) } };
+        },
+        else => return null,
+    }
+}
+
+pub const dns_ttl_ms: i64 = 60_000;
+const dns_max_entries = 4096;
+
+const dns_cache = struct {
+    const Entry = struct { addr: net.IpAddress, expires_ms: i64 };
+    var mutex: std.Io.Mutex = .init;
+    var map: std.StringHashMapUnmanaged(Entry) = .empty;
+
+    fn get(host: []const u8) ?net.IpAddress {
+        mutex.lockUncancelable(rt.io);
+        defer mutex.unlock(rt.io);
+        const e = map.get(host) orelse return null;
+        if (e.expires_ms <= rt.nowMs()) return null;
+        return e.addr;
+    }
+
+    fn put(host: []const u8, addr: net.IpAddress) void {
+        mutex.lockUncancelable(rt.io);
+        defer mutex.unlock(rt.io);
+        const entry: Entry = .{ .addr = addr, .expires_ms = rt.nowMs() + dns_ttl_ms };
+        if (map.getPtr(host)) |e| {
+            e.* = entry;
+            return;
+        }
+        if (map.count() >= dns_max_entries) clearLocked();
+        const key = rt.gpa.dupe(u8, host) catch return;
+        map.put(rt.gpa, key, entry) catch rt.gpa.free(key);
+    }
+
+    fn remove(host: []const u8) void {
+        mutex.lockUncancelable(rt.io);
+        defer mutex.unlock(rt.io);
+        if (map.fetchRemove(host)) |kv| rt.gpa.free(kv.key);
+    }
+
+    fn clearLocked() void {
+        var it = map.keyIterator();
+        while (it.next()) |k| rt.gpa.free(k.*);
+        map.clearRetainingCapacity();
+    }
+};
+
+/// TCP Fast Open on a listening socket (needs net.ipv4.tcp_fastopen & 2).
+/// Saves one RTT for clients that send data in the SYN. Best effort.
+pub fn setFastOpenListener(handle: anytype) void {
+    const qlen: c_int = 256;
+    const TCP_FASTOPEN = 23;
+    std.posix.setsockopt(handle, std.posix.IPPROTO.TCP, TCP_FASTOPEN, std.mem.asBytes(&qlen)) catch {};
 }

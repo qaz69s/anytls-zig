@@ -57,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
     const addr = net.IpAddress.parse(host, hp.port) catch |e| log.fatal("listen server tcp: {s}: {t}", .{ listen, e });
     var server = addr.listen(rt.io, .{ .mode = .stream, .reuse_address = true }) catch |e|
         log.fatal("listen server tcp: {t}", .{e});
+    conn.setFastOpenListener(server.socket.handle);
 
     if (cert_path.len > 0 or key_path.len > 0) {
         if (cert_path.len == 0 or key_path.len == 0) log.fatal("-cert and -key must be used together", .{});
