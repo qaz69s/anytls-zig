@@ -30,7 +30,7 @@ jobs:
             cp zig-out/bin/anytls-client "dist/anytls-client-$name"
           }
           build x86_64    -Dtarget=x86_64-linux
-          build x86_64-v3 -Dtarget=x86_64-linux -Dcpu=x86_64_v3
+          build x86_64-v3 -Dtarget=x86_64-linux -Dcpu=x86_64_v3+aes+pclmul
           build aarch64   -Dtarget=aarch64-linux
           chmod +x dist/*
           file dist/*
