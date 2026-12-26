@@ -1,0 +1,57 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Build
+        run: |
+          set -e
+          mkdir -p dist
+          build() { # <asset 后缀> <zig 参数...>
+            local name=$1; shift
+            rm -rf zig-out
+            zig build -Doptimize=ReleaseSafe -Dstrip=true "$@"
+            cp zig-out/bin/anytls-server "dist/anytls-server-$name"
+            cp zig-out/bin/anytls-client "dist/anytls-client-$name"
+          }
+          build x86_64    -Dtarget=x86_64-linux
+          build x86_64-v3 -Dtarget=x86_64-linux -Dcpu=x86_64_v3
+          build aarch64   -Dtarget=aarch64-linux
+          chmod +x dist/*
+          file dist/*
+          (cd dist && sha256sum anytls-* > sha256sums.txt && cat sha256sums.txt)
+
+      - name: Smoke test (server + client + curl via socks5)
+        run: |
+          set -e
+          openssl ecparam -genkey -name prime256v1 -out k.pem
+          openssl req -new -x509 -days 30 -key k.pem -out c.pem -subj "/CN=www.bing.com" -addext "subjectAltName=DNS:www.bing.com"
+          for v in x86_64 x86_64-v3; do
+            LOG_LEVEL=info dist/anytls-server-$v -l "[::]:18443" -p 'test密码' -cert c.pem -key k.pem & S=$!
+            sleep 1
+            dist/anytls-client-$v -l 127.0.0.1:11080 -s 127.0.0.1:18443 -sni www.bing.com -p 'test密码' & C=$!
+            sleep 1
+            curl -fsS --max-time 15 -x socks5h://127.0.0.1:11080 https://www.example.com -o /dev/null -w "$v %{http_code}\n"
+            kill $S $C; wait $S $C 2>/dev/null || true
+          done
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
