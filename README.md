@@ -6,7 +6,7 @@ Zig 客户端可以连 Go 服务端，Go 客户端可以连 Zig 服务端。
 - Zig 版本：**0.17.1**（ziglang.org 当前最新稳定版，`minimum_zig_version = 0.17.0`）
 - TLS：纯 Zig 的 [ianic/tls.zig](https://github.com/ianic/tls.zig)，基于提交
   `bd22bcb73f423389441a1de80bf031ef1b623cce`（"update to zig 0.17"，2026-10-03），**以源码形式内置在 `vendor/tls/`**，
-  并打了几个性能补丁（AArch64 AES-GCM 快速实现、聚合写、批量读，详见 `vendor/tls/PATCHES.md`）。无 OpenSSL、无 libc 依赖。
+  并打了几个性能补丁（AArch64/x86_64 AES-GCM 快速实现、自研 ChaCha20-Poly1305、每方向缓存展开后的密钥、聚合写、批量读，详见 `vendor/tls/PATCHES.md`）。无 OpenSSL、无 libc 依赖。
 - 并发模型：`std.Io.Threaded` + `std.Thread`，每个连接 / 每个 stream 一个线程（阻塞 IO）。
 - 生成的可执行文件不依赖 libc，默认即为静态链接。
 

@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['**']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: CPU
+        run: grep -m1 "model name" /proc/cpuinfo; grep -o -m1 -w 'aes\|vaes\|vpclmulqdq\|avx512f\|avx2' /proc/cpuinfo | sort -u | tr '\n' ' '
+
+      - name: Unit tests (Debug)
+        run: zig build test --summary all
+
+      # Debug 在 x86_64 上用自研后端，fast_gcm/fast_chacha 的汇编/向量路径只在 LLVM 后端编译：再用 ReleaseSafe 跑一遍。
+      - name: Unit tests (ReleaseSafe, native)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
+
+      - name: tls.zig crypto tests (ReleaseSafe; native, x86_64_v3, baseline)
+        run: |
+          for cpu in native x86_64_v3 baseline; do
+            echo "== $cpu"
+            zig test -OReleaseSafe -mcpu=$cpu vendor/tls/src/fast_gcm.zig
+            zig test -OReleaseSafe -mcpu=$cpu vendor/tls/src/fast_chacha.zig
+            zig test -OReleaseSafe -mcpu=$cpu vendor/tls/src/cipher.zig
+          done
+
+      - name: Build (ReleaseSafe, x86_64_v3) + cross (aarch64, x86_64 baseline)
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dcpu=x86_64_v3
+          zig build -Doptimize=ReleaseSafe -Dtarget=aarch64-linux -p out-aarch64
+          zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux -Dcpu=baseline -p out-x86_64
+
+      - name: Smoke test (server + client + curl via socks5)
+        run: |
+          set -e
+          zig-out/bin/anytls-server -l "127.0.0.1:18443" -p 'test' & S=$!
+          sleep 1
+          zig-out/bin/anytls-client -l 127.0.0.1:11080 -s 127.0.0.1:18443 -p 'test' & C=$!
+          sleep 1
+          curl -sS -o /dev/null -w '%{http_code}\n' --max-time 20 --socks5-hostname 127.0.0.1:11080 https://www.example.com/
+          kill $S $C

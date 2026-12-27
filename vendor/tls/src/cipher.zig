@@ -11,6 +11,7 @@ const Record = record.Record;
 const Transcript = @import("transcript.zig").Transcript;
 const proto = @import("protocol.zig");
 const fast_gcm = @import("fast_gcm.zig"); // anytls-zig patch
+const fast_chacha = @import("fast_chacha.zig"); // anytls-zig patch
 
 // tls 1.2 cbc cipher types
 const CbcAes128Sha1 = CbcType(crypto.core.aes.Aes128, Sha1);
@@ -20,11 +21,11 @@ const CbcAes256Sha384 = CbcType(crypto.core.aes.Aes256, Sha384);
 const Aead12Aes128Gcm = Aead12Type(fast_gcm.Aes128Gcm);
 const Aead12Aes256Gcm = Aead12Type(fast_gcm.Aes256Gcm);
 // tls 1.2 chacha cipher type
-const Aead12ChaCha = Aead12ChaChaType(crypto.aead.chacha_poly.ChaCha20Poly1305);
+const Aead12ChaCha = Aead12ChaChaType(fast_chacha.ChaCha20Poly1305);
 // tls 1.3 cipher types
 const Aes128GcmSha256 = Aead13Type(fast_gcm.Aes128Gcm, Sha256);
 const Aes256GcmSha384 = Aead13Type(fast_gcm.Aes256Gcm, Sha384);
-const ChaChaSha256 = Aead13Type(crypto.aead.chacha_poly.ChaCha20Poly1305, Sha256);
+const ChaChaSha256 = Aead13Type(fast_chacha.ChaCha20Poly1305, Sha256);
 const Aegis128Sha256 = Aead13Type(crypto.aead.aegis.Aegis128L, Sha256);
 
 pub const encrypt_overhead_tls_12: comptime_int = @max(
@@ -247,6 +248,9 @@ fn Aead12Type(comptime AeadType: type) type {
         decrypt_iv: [iv_len]u8,
         encrypt_seq: u64 = 0,
         decrypt_seq: u64 = 0,
+        // anytls-zig patch: expanded key per direction, rebuilt only when the key changes.
+        enc_cache: fast_gcm.KeyCache(AeadType) = .{},
+        dec_cache: fast_gcm.KeyCache(AeadType) = .{},
         rng: std.Random,
 
         const Self = @This();
@@ -291,7 +295,7 @@ fn Aead12Type(comptime AeadType: type) type {
             self.rng.bytes(explicit_iv);
             const iv = self.encrypt_iv ++ explicit_iv.*;
             const ad = additionalData(self.encrypt_seq, content_type, cleartext.len);
-            AeadType.encrypt(ciphertext, auth_tag, cleartext, &ad, iv, self.encrypt_key);
+            self.enc_cache.encrypt(self.encrypt_key, ciphertext, auth_tag, cleartext, &ad, iv);
             self.encrypt_seq +%= 1;
 
             return buf[0..record_len];
@@ -323,7 +327,7 @@ fn Aead12Type(comptime AeadType: type) type {
             const iv = self.decrypt_iv ++ explicit_iv.*;
             const ad = additionalData(self.decrypt_seq, rec.content_type, cleartext_len);
             const cleartext = buf[0..cleartext_len];
-            AeadType.decrypt(cleartext, ciphertext, auth_tag.*, &ad, iv, self.decrypt_key) catch return error.TlsDecryptError;
+            self.dec_cache.decrypt(self.decrypt_key, cleartext, ciphertext, auth_tag.*, &ad, iv) catch return error.TlsDecryptError;
             self.decrypt_seq +%= 1;
             return .{ rec.content_type, cleartext };
         }
@@ -343,6 +347,9 @@ fn Aead12ChaChaType(comptime AeadType: type) type {
         decrypt_iv: [nonce_len]u8,
         encrypt_seq: u64 = 0,
         decrypt_seq: u64 = 0,
+        // anytls-zig patch: expanded key per direction, rebuilt only when the key changes.
+        enc_cache: fast_gcm.KeyCache(AeadType) = .{},
+        dec_cache: fast_gcm.KeyCache(AeadType) = .{},
 
         const Self = @This();
 
@@ -380,7 +387,7 @@ fn Aead12ChaChaType(comptime AeadType: type) type {
 
             const ad = additionalData(self.encrypt_seq, content_type, cleartext.len);
             const iv = ivWithSeq(nonce_len, self.encrypt_iv, self.encrypt_seq);
-            AeadType.encrypt(ciphertext, auth_tag, cleartext, &ad, iv, self.encrypt_key);
+            self.enc_cache.encrypt(self.encrypt_key, ciphertext, auth_tag, cleartext, &ad, iv);
             self.encrypt_seq +%= 1;
 
             buf[0..record.header_len].* = record.header(content_type, ciphertext.len + auth_tag.len);
@@ -412,7 +419,7 @@ fn Aead12ChaChaType(comptime AeadType: type) type {
 
             const ad = additionalData(self.decrypt_seq, rec.content_type, cleartext_len);
             const iv = ivWithSeq(nonce_len, self.decrypt_iv, self.decrypt_seq);
-            AeadType.decrypt(cleartext, ciphertext, auth_tag.*, &ad, iv, self.decrypt_key) catch return error.TlsDecryptError;
+            self.dec_cache.decrypt(self.decrypt_key, cleartext, ciphertext, auth_tag.*, &ad, iv) catch return error.TlsDecryptError;
             self.decrypt_seq +%= 1;
             return .{ rec.content_type, cleartext };
         }
@@ -438,6 +445,9 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
         decrypt_iv: [nonce_len]u8,
         encrypt_seq: u64 = 0,
         decrypt_seq: u64 = 0,
+        // anytls-zig patch: expanded key per direction, rebuilt only when the key changes.
+        enc_cache: fast_gcm.KeyCache(AeadType) = .{},
+        dec_cache: fast_gcm.KeyCache(AeadType) = .{},
 
         const Self = @This();
 
@@ -507,7 +517,7 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
             const auth_tag = buf[record.header_len + ciphertext.len ..][0..auth_tag_len];
 
             const iv = ivWithSeq(nonce_len, self.encrypt_iv, self.encrypt_seq);
-            AeadType.encrypt(ciphertext, auth_tag, ciphertext, header, iv, self.encrypt_key);
+            self.enc_cache.encrypt(self.encrypt_key, ciphertext, auth_tag, ciphertext, header, iv);
             self.encrypt_seq +%= 1;
             return buf[0..record_len];
         }
@@ -539,7 +549,7 @@ fn Aead13Type(comptime AeadType: type, comptime Hash: type) type {
             const auth_tag = rec.payload[ciphertext_len..][0..auth_tag_len];
 
             const iv = ivWithSeq(nonce_len, self.decrypt_iv, self.decrypt_seq);
-            AeadType.decrypt(buf[0..ciphertext_len], ciphertext, auth_tag.*, rec.header, iv, self.decrypt_key) catch return error.TlsBadRecordMac;
+            self.dec_cache.decrypt(self.decrypt_key, buf[0..ciphertext_len], ciphertext, auth_tag.*, rec.header, iv) catch return error.TlsBadRecordMac;
 
             // Remove zero bytes padding
             var content_type_idx: usize = ciphertext_len - 1;

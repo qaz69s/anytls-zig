@@ -66,7 +66,7 @@ const FrameReader = struct {
     fn readMore(fr: *FrameReader) !void {
         if (fr.buf.len - fr.end < min_free) {
             const n = fr.end - fr.start;
-            std.mem.copyForwards(u8, fr.buf[0..n], fr.buf[fr.start..fr.end]);
+            @memmove(fr.buf[0..n], fr.buf[fr.start..fr.end]);
             fr.start = 0;
             fr.end = n;
         }
