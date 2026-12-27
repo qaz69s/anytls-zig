@@ -13,9 +13,9 @@
 //! N is 8 on AArch64 (two NEON registers per word, enough ILP for 4 SIMD pipes)
 //! and with AVX2, 16 with AVX-512, 4 elsewhere.
 //!
-//! Poly1305 processes four blocks per reduction (Horner with r^4, r^3, r^2, r
-//! in radix 2^44) which breaks the multiply/carry dependency chain of the
-//! one-block-at-a-time loop.
+//! Poly1305 runs in general-purpose registers (radix 2^64) and is "stitched"
+//! into the ChaCha rounds, so its multiplies overlap with the vector work.
+//! A radix-2^44 four-block variant (`Poly44`) is kept for reference/tests.
 const std = @import("std");
 const builtin = @import("builtin");
 const mem = std.mem;
@@ -271,7 +271,12 @@ pub fn hchacha20(key: [32]u8, n16: [16]u8) [32]u8 {
 /// one block at a time, the same arithmetic as std (measured ~1.4x faster than the
 /// radix-2^44 aggregated version on a Xeon 6975P). Elsewhere (AArch64 and others):
 /// radix 2^44 with 4 blocks per reduction (~1.2x faster than std on Neoverse V2).
-pub const Poly1305 = if (builtin.cpu.arch == .x86_64) Poly64 else Poly44;
+/// Radix 2^64 everywhere. On AArch64 the 2^44 four-block version is ~10% faster
+/// on its own (shorter dependency chain), but in the stitched AEAD loop the
+/// Poly1305 work only has to hide behind the vector ChaCha rounds, and there the
+/// instruction count is what matters: 2^64 needs ~2.5x fewer instructions per
+/// block, so the AEAD is ~12% faster with it (Neoverse V2, 16 KiB: 1.10 vs 0.98 GB/s).
+pub const Poly1305 = Poly64;
 
 pub const Poly64 = struct {
     r: [2]u64,
@@ -296,50 +301,37 @@ pub const Poly64 = struct {
         return .{ v2[0], v1[1] | v2[1] };
     }
 
+    /// One block, OpenSSL's base 2^64 form: with s1 = r1 + (r1 >> 2) (= 5*r1/4,
+    /// exact because r1's low 2 bits are clamped to 0) the 2^130 wrap-around is
+    /// folded into the products, so a block is 4 wide + 2 narrow multiplies.
     inline fn step(r: [2]u64, h: [3]u64, m: *const [16]u8, hibit: u64) [3]u64 {
         const mulWide = std.math.mulWide;
+        const r0 = r[0];
+        const r1 = r[1];
+        const s1 = r1 +% (r1 >> 2);
         const in0 = mem.readInt(u64, m[0..8], .little);
         const in1 = mem.readInt(u64, m[8..16], .little);
         var v = @addWithOverflow(h[0], in0);
-        var h0 = v[0];
+        const h0 = v[0];
         v = adc(h[1], in1, v[1]);
-        var h1 = v[0];
-        var h2 = h[2] +% v[1] +% hibit;
+        const h1 = v[0];
+        const h2 = h[2] +% v[1] +% hibit;
 
-        const m0 = mulWide(u64, h0, r[0]);
-        const h1r0 = mulWide(u64, h1, r[0]);
-        const h0r1 = mulWide(u64, h0, r[1]);
-        const h2r0 = mulWide(u64, h2, r[0]);
-        const h1r1 = mulWide(u64, h1, r[1]);
-        const m3 = mulWide(u64, h2, r[1]);
-        const m1 = h1r0 +% h0r1;
-        const m2 = h2r0 +% h1r1;
-
-        const t0: u64 = @truncate(m0);
-        v = @addWithOverflow(@as(u64, @truncate(m1)), @as(u64, @truncate(m0 >> 64)));
-        const t1 = v[0];
-        v = adc(@as(u64, @truncate(m2)), @as(u64, @truncate(m1 >> 64)), v[1]);
-        const t2 = v[0];
-        v = adc(@as(u64, @truncate(m3)), @as(u64, @truncate(m2 >> 64)), v[1]);
-        const t3 = v[0];
-
-        h0 = t0;
-        h1 = t1;
-        h2 = t2 & 3;
-        const cclo = t2 & ~@as(u64, 3);
-        const cchi = t3;
-        v = @addWithOverflow(h0, cclo);
-        h0 = v[0];
-        v = adc(h1, cchi, v[1]);
-        h1 = v[0];
-        h2 +%= v[1];
-        const cc = (cclo | (@as(u128, cchi) << 64)) >> 2;
-        v = @addWithOverflow(h0, @as(u64, @truncate(cc)));
-        h0 = v[0];
-        v = adc(h1, @as(u64, @truncate(cc >> 64)), v[1]);
-        h1 = v[0];
-        h2 +%= v[1];
-        return .{ h0, h1, h2 };
+        const d0 = mulWide(u64, h0, r0) +% mulWide(u64, h1, s1);
+        var d1 = mulWide(u64, h0, r1) +% mulWide(u64, h1, r0) +% @as(u128, h2 *% s1);
+        var e2 = h2 *% r0;
+        var o0: u64 = @truncate(d0);
+        d1 +%= d0 >> 64;
+        var o1: u64 = @truncate(d1);
+        e2 +%= @as(u64, @truncate(d1 >> 64));
+        const c = (e2 >> 2) +% (e2 & ~@as(u64, 3));
+        e2 &= 3;
+        v = @addWithOverflow(o0, c);
+        o0 = v[0];
+        v = @addWithOverflow(o1, @as(u64, v[1]));
+        o1 = v[0];
+        e2 +%= v[1];
+        return .{ o0, o1, e2 };
     }
 
     inline fn group(p: *const Poly64, h: [3]u64, m: *const [64]u8) [3]u64 {
