@@ -71,16 +71,27 @@ const ServerCtx = struct {
     is_connect: bool,
     destination: Addr,
     stop: std.atomic.Value(bool) = .init(false),
+    /// Monotonic ms of the last packet in either direction.
+    last_active_ms: std.atomic.Value(i64),
 };
+
+/// Close a UDP association after this long with no packet either way (like
+/// sing-box's UDP NAT timeout). Without it every DNS / QUIC flow the client
+/// never closes keeps two threads, a socket and a 256 KiB pipe forever.
+pub const idle_timeout_ms: i64 = 120_000;
 
 fn udpToStream(ctx: *ServerCtx) void {
     var buf: [65535 + 300]u8 = undefined;
     const hdr_room = 300;
     while (!ctx.stop.load(.acquire)) {
         const msg = ctx.udp.sock.receiveTimeout(rt.io, buf[hdr_room..], .{ .duration = .{ .raw = .fromMilliseconds(500), .clock = .awake } }) catch |e| switch (e) {
-            error.Timeout => continue,
+            error.Timeout => {
+                if (rt.nowMs() - ctx.last_active_ms.load(.monotonic) > idle_timeout_ms) break;
+                continue;
+            },
             else => break,
         };
+        ctx.last_active_ms.store(rt.nowMs(), .monotonic);
         const n = msg.data.len;
         var hdr: [300]u8 = undefined;
         var hl: usize = 0;
@@ -113,7 +124,7 @@ pub fn serve(st: *Stream) void {
     defer udp.close();
     st.handshakeSuccess();
 
-    var ctx: ServerCtx = .{ .stream = st, .udp = &udp, .is_connect = flag[0] != 0, .destination = dest };
+    var ctx: ServerCtx = .{ .stream = st, .udp = &udp, .is_connect = flag[0] != 0, .destination = dest, .last_active_ms = .init(rt.nowMs()) };
     const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, udpToStream, .{&ctx}) catch return;
     defer {
         ctx.stop.store(true, .release);
@@ -130,6 +141,7 @@ pub fn serve(st: *Stream) void {
         st.readFull(&lb) catch break;
         const len = std.mem.readInt(u16, &lb, .big);
         st.readFull(buf[0..len]) catch break;
+        ctx.last_active_ms.store(rt.nowMs(), .monotonic);
         var ip: ?net.IpAddress = null;
         if (target.kind == .fqdn) {
             if (cached_name) |cn| {

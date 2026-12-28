@@ -22,6 +22,7 @@ pub const TlsConn = struct {
 
     fn alloc(stream: net.Stream) !*TlsConn {
         setNoDelay(stream);
+        setKeepAlive(stream.socket.handle);
         const self = try rt.gpa.create(TlsConn);
         self.stream = stream;
         self.shut = .init(false);
@@ -118,6 +119,22 @@ pub const TlsConn = struct {
 pub fn setNoDelay(stream: net.Stream) void {
     const one: c_int = 1;
     std.posix.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch {};
+}
+
+/// TCP keepalive: probe after 60 s idle, every 15 s, give up after 4 misses
+/// (~2 min). Without it a peer that vanished without FIN/RST (router redial,
+/// NAT timeout) leaves a half-open socket whose threads and buffers are never
+/// released. Best effort.
+pub fn setKeepAlive(handle: anytype) void {
+    const L = std.os.linux;
+    const on: c_int = 1;
+    const idle: c_int = 60;
+    const intvl: c_int = 15;
+    const cnt: c_int = 4;
+    std.posix.setsockopt(handle, L.SOL.SOCKET, L.SO.KEEPALIVE, std.mem.asBytes(&on)) catch return;
+    std.posix.setsockopt(handle, std.posix.IPPROTO.TCP, L.TCP.KEEPIDLE, std.mem.asBytes(&idle)) catch {};
+    std.posix.setsockopt(handle, std.posix.IPPROTO.TCP, L.TCP.KEEPINTVL, std.mem.asBytes(&intvl)) catch {};
+    std.posix.setsockopt(handle, std.posix.IPPROTO.TCP, L.TCP.KEEPCNT, std.mem.asBytes(&cnt)) catch {};
 }
 
 /// Plain TCP endpoint with an optional small read-ahead buffer.

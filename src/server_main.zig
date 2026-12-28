@@ -103,7 +103,11 @@ fn handleTcpConnection(stream: net.Stream) void {
         tc.destroy();
         return;
     };
-    sess.runServer();
+    // The TLS handshake runs deep (certificate signing, transcript, record
+    // buffers) and the stack pages it touches stay resident for the thread's
+    // whole life. Run the long-lived receive loop on a fresh thread so this
+    // one exits and its stack is unmapped.
+    rt.spawn(session.Session.runServer, .{sess}) catch sess.runServer();
 }
 
 fn authenticate(tc: *conn.TlsConn) bool {
@@ -143,6 +147,7 @@ fn proxyOutboundTcp(st: *session.Stream, dest: *const socksaddr.Addr) void {
         st.handshakeFailure(msg);
         return;
     };
+    conn.setKeepAlive(s.socket.handle);
     var tcp = conn.TcpConn.init(s);
     defer tcp.close();
     st.handshakeSuccess();
